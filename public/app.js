@@ -1311,7 +1311,12 @@ async function getVtValueMap(){
     const nameById = {};
     const colByTable = {};
     // Önce yetkili liste (supervisor); başarısızsa (giriş yapılmamış) public listeye düş.
-    const endpoints = ['/api/veri-tipi/list', '/api/public/veri-tipi/list'];
+    const isSupervisor = currentUser &&
+      (currentUser.role === 'supervisor' || currentUser.role === 'admin');
+
+    const endpoints = isSupervisor
+      ? ['/api/veri-tipi/list', '/api/public/veri-tipi/list']
+      : ['/api/public/veri-tipi/list'];
     for (const url of endpoints) {
       try {
         const r = await fetch(url);
@@ -8260,9 +8265,31 @@ function sortEventTypePickerOptions(sel) {
 async function loadOlayTypes() {
   const sel = qs('#event_type');
   try {
-    const r = await fetch('/api/event_types');
-    if (!r.ok) throw new Error('HTTP ' + r.status);
-    const list = await r.json();
+    let list;
+    try {
+      const r = await fetch('/api/event_types');
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      list = await r.json();
+
+      try {
+        localStorage.setItem(
+          'dide_offline_event_types',
+          JSON.stringify(list)
+        );
+      } catch {}
+    } catch (error) {
+      if (navigator.onLine && !(error instanceof TypeError)) {
+        throw error;
+      }
+
+      const cached = localStorage.getItem(
+        'dide_offline_event_types'
+      );
+
+      if (!cached) throw error;
+
+      list = JSON.parse(cached);
+    }
 
     if (sel) {
       sel.innerHTML = `<option value="">-- ${t('pleaseSelect')} --</option>`;
@@ -11998,7 +12025,70 @@ async function submitOlay(){
   
   const wasEditing = !!editingEventId;
   const editedEventId = editingEventId;
-  
+
+  const offlineOwner = currentUser ? {...currentUser} : null;
+  const offlineEligible = !wasEditing && offlineOwner &&
+    !payload.photo_urls.length && !payload.video_urls.length;
+
+  const requestId = offlineEligible ? crypto.randomUUID() : null;
+
+  // Save locally when the connection is unavailable.
+  async function saveOfflineReport() {
+    try {
+      if (!offlineOwner) {
+        throw new Error('Login required');
+      }
+
+      if (payload.photo_urls.length || payload.video_urls.length) {
+        throw new Error(
+          'Offline reports cannot contain photos or videos.'
+        );
+      }
+
+      await window.DiDEOffline.enqueue(payload, offlineOwner, requestId);
+
+      toast(
+        'Offline report saved. Waiting for connection.',
+        'success'
+      );
+
+      photoUrls = [];
+      videoUrls = [];
+      renderMediaLists();
+      stopLiveLocation();
+      resetEdit();
+      __gpsAddDirection = null;
+      clearPhotoShots();
+
+      __currentPolygonPkValues = null;
+      __currentPolygonGeometry = null;
+      __pendingLocationLat = null;
+      __pendingLocationLng = null;
+      clearPolygonHighlight();
+
+      const olayCard = qs('#olay-card');
+      if (olayCard) hide(olayCard);
+
+      document.getElementById('map')
+        ?.classList.remove('blur-background');
+
+      document.querySelectorAll(
+        '.header-back-btn, .card-back-btn'
+      ).forEach(btn => btn.remove());
+
+    } catch (error) {
+      setError(errEl, error.message);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+
+  }
+
+  if (!wasEditing && !navigator.onLine) {
+    await saveOfflineReport();
+    return;
+  }
+
   try {
     let r, d;
     if (wasEditing) {
@@ -12011,12 +12101,40 @@ async function submitOlay(){
       if (!r.ok) throw new Error(d.message || d.error || r.status);
       toast(t('eventUpdated', {id: editedEventId}), 'success');
     } else {
-      r = await fetch('/api/submit_olay', { 
-        method:'POST', 
-        headers:{'Content-Type':'application/json'}, 
-        body:JSON.stringify(payload) 
-      });
-      d = await r.json().catch(() => ({}));
+      const outgoingPayload = offlineEligible
+        ? {...payload, client_request_id: requestId,
+           offline_owner_id: offlineOwner.id}
+        : payload;
+
+      try {
+        r = await fetch('/api/submit_olay', {
+          method:'POST',
+          headers:{'Content-Type':'application/json'},
+          body:JSON.stringify(outgoingPayload)
+        });
+      } catch (networkError) {
+        if (offlineEligible && networkError instanceof TypeError) {
+          await saveOfflineReport();
+          return;
+        }
+        throw networkError;
+      }
+
+      try {
+        d = await r.json();
+      } catch (responseError) {
+        if (offlineEligible && r.ok) {
+          await saveOfflineReport();
+          return;
+        }
+        d = {};
+      }
+
+      if (offlineEligible && r.ok &&
+          (d.success !== true || d.event_id == null)) {
+        await saveOfflineReport();
+        return;
+      }
       if (!r.ok) {
         // Gönderi aralığı dolmadı → kalan süreyi kullanıcıya göster (form açık kalır)
         if (r.status === 429 && d && d.error === 'submit_interval_wait') {
@@ -12102,7 +12220,7 @@ function setLocateUI(running){
       btnUse.classList.add('danger');
       btnUse.title = t('cancelLocation');
     } else {
-      btnUse.innerHTML = `<img src="/add-position.svg" onerror="this.onerror=null;this.src='/useposition.svg';" alt="${t('location')}" width="20" height="20" />`;
+      btnUse.innerHTML = `<img src="/useposition.svg" onerror="this.onerror=null;this.src='/useposition.svg';" alt="${t('location')}" width="20" height="20" />`;
       btnUse.classList.remove('danger');
       btnUse.title = t('useMyLocation');
     }
@@ -15087,7 +15205,7 @@ function importWizardBack() {
     const btn = document.createElement('button');
     btn.id = 'btn-use-location';
     btn.className = 'btn ghost icon-btn';
-    btn.innerHTML = `<img src="/add-position.svg" onerror="this.onerror=null;this.src='/useposition.svg';" alt="${t('location')}" width="20" height="20" />`;
+    btn.innerHTML = `<img src="/useposition.svg" onerror="this.onerror=null;this.src='/useposition.svg';" alt="${t('location')}" width="20" height="20" />`;
     btn.title = t('useMyLocation');
     btn.style.display = 'none';
     btn.onclick = () => {
@@ -17956,3 +18074,290 @@ if (document.readyState === 'loading'){
 } else {
   try { initProfileOverlay(); startSupervisorPolling(); } catch(e){ console.warn('initProfileOverlay', e); }
 }
+
+// ===== DiDE Offline Synchronization =====
+// Dicle Berivan Sahin - 2220674030
+
+let offlineSyncRunning = false;
+
+function offlineText(tr, en) {
+    return document.documentElement.lang
+        .toLowerCase().startsWith('en') ? en : tr;
+}
+
+async function updateOfflineStatus() {
+    let badge = document.getElementById('dide-offline-status');
+
+    if (!badge) {
+        badge = document.createElement('div');
+        badge.id = 'dide-offline-status';
+
+        Object.assign(badge.style, {
+            position: 'fixed',
+            bottom: '35px',
+            left: '12px',
+            zIndex: '9999',
+            padding: '10px 14px',
+            borderRadius: '8px',
+            fontSize: '13px',
+            fontWeight: '600',
+            color: '#ffffff',
+            boxShadow: '0 2px 8px #0003',
+            pointerEvents: 'none'
+        });
+
+        badge.setAttribute('role', 'status');
+        document.body.appendChild(badge);
+    }
+
+    if (!currentUser) {
+        badge.style.display = 'none';
+        return;
+    }
+
+    try {
+        const count = await window.DiDEOffline.count(currentUser);
+
+        badge.style.display = 'block';
+
+        badge.style.background = offlineSyncRunning
+            ? '#2563eb'
+            : navigator.onLine ? '#15803d' : '#b45309';
+
+        const status = offlineSyncRunning
+            ? offlineText('Senkronize ediliyor', 'Synchronizing')
+            : navigator.onLine
+                ? offlineText('Çevrimiçi', 'Online')
+                : offlineText('Çevrimdışı', 'Offline');
+
+        badge.textContent = status + ' | ' +
+            offlineText('Bekleyen: ', 'Pending: ') + count;
+
+    } catch (error) {
+        console.warn('Offline status error:', error);
+    }
+}
+
+async function syncOfflineEvents() {
+    if (offlineSyncRunning || !navigator.onLine || !currentUser) {
+        return;
+    }
+
+    offlineSyncRunning = true;
+
+    const user = { ...currentUser };
+    let synced = 0;
+
+    try {
+        await updateOfflineStatus();
+
+        const records = await window.DiDEOffline.pending(user);
+
+        for (const record of records) {
+            if (!navigator.onLine ||
+                !currentUser ||
+                String(currentUser.id) !== String(user.id) ||
+                currentUser.username !== user.username) {
+                break;
+            }
+
+            const response = await fetch('/api/submit_olay', {
+                method: 'POST',
+                credentials: 'include',
+                headers: {
+                    'Content-Type': 'application/json'
+                },
+                body: JSON.stringify({
+                    ...record.payload,
+                    offline_owner_id: user.id
+                })
+            });
+
+            const result = await response.json().catch(() => ({}));
+
+            if (!response.ok || result.success !== true ||
+                result.event_id == null) {
+                console.warn(
+                    'Offline synchronization pending:',
+                    response.status,
+                    result
+                );
+                break;
+            }
+
+            await window.DiDEOffline.remove(record.id, user);
+            synced++;
+        }
+
+        if (synced > 0 && currentUser &&
+            String(currentUser.id) === String(user.id)) {
+            toast(
+                synced + offlineText(
+                    ' kayıt senkronize edildi.',
+                    ' reports synchronized.'
+                ),
+                'success'
+            );
+
+            await loadExistingEvents({ publicMode: false });
+        }
+
+    } catch (error) {
+        console.warn('Offline synchronization deferred:', error);
+    } finally {
+        offlineSyncRunning = false;
+        await updateOfflineStatus();
+    }
+}
+
+window.addEventListener('online', () => {
+    updateOfflineStatus();
+    syncOfflineEvents();
+});
+
+window.addEventListener('offline', updateOfflineStatus);
+window.addEventListener('dide-queue-change', updateOfflineStatus);
+window.addEventListener('languagechange', updateOfflineStatus);
+
+setInterval(() => {
+    updateOfflineStatus();
+    syncOfflineEvents();
+}, 15000);
+
+// ===== End Offline Synchronization =====
+
+// ===== Offline Pending Map Markers =====
+
+let offlinePendingLayer = null;
+let offlineRenderVersion = 0;
+let offlineRenderSignature = null;
+let offlineRenderedMap = null;
+let offlineRenderedOwner = null;
+
+async function renderOfflinePendingMarkers() {
+    const version = ++offlineRenderVersion;
+    const owner = currentUser
+        ? JSON.stringify([currentUser.id, currentUser.username])
+        : null;
+
+    if (offlineRenderedOwner !== owner ||
+        offlineRenderedMap !== map) {
+        if (offlinePendingLayer) {
+            offlinePendingLayer.clearLayers();
+            offlinePendingLayer.remove();
+            offlinePendingLayer = null;
+        }
+        offlineRenderSignature = null;
+        offlineRenderedOwner = owner;
+        offlineRenderedMap = map;
+    }
+
+    if (!currentUser || !map || !window.DiDEOffline) {
+        return;
+    }
+
+    const user = { ...currentUser };
+    const targetMap = map;
+
+    try {
+        const records = await window.DiDEOffline.pending(user);
+
+        if (version !== offlineRenderVersion ||
+            !currentUser ||
+            map !== targetMap ||
+            String(currentUser.id) !== String(user.id) ||
+            currentUser.username !== user.username) {
+            return;
+        }
+
+        const signature = JSON.stringify([
+            user.id,
+            user.username,
+            document.documentElement.lang,
+            records
+        ]);
+
+        if (offlineRenderSignature === signature &&
+            offlinePendingLayer &&
+            map.hasLayer(offlinePendingLayer)) {
+            return;
+        }
+
+        if (!offlinePendingLayer) {
+            offlinePendingLayer = L.layerGroup();
+        }
+
+        offlinePendingLayer.clearLayers();
+
+        if (!map.hasLayer(offlinePendingLayer)) {
+            offlinePendingLayer.addTo(map);
+        }
+
+        for (const record of records) {
+            const lat = Number(record.payload.latitude);
+            const lng = Number(record.payload.longitude);
+
+            if (!Number.isFinite(lat) ||
+                !Number.isFinite(lng) ||
+                Math.abs(lat) > 90 ||
+                Math.abs(lng) > 180) {
+                continue;
+            }
+
+            const content = document.createElement('div');
+
+            const heading = document.createElement('strong');
+            heading.style.color = '#b45309';
+            heading.textContent = offlineText(
+                'Senkronizasyon bekliyor',
+                'Pending synchronization'
+            );
+
+            const description = document.createElement('p');
+            description.textContent =
+                record.payload.description || '';
+
+            const info = document.createElement('small');
+            info.textContent = offlineText(
+                'Bu kayıt henüz sunucuya aktarılmadı.',
+                'This report has not been uploaded yet.'
+            );
+
+            content.append(heading, description, info);
+
+            L.marker([lat, lng], {
+                icon: pinIcon('#f59e0b'),
+                zIndexOffset: 600
+            })
+            .bindPopup(content)
+            .addTo(offlinePendingLayer);
+        }
+        offlineRenderSignature = signature;
+    } catch (error) {
+        console.warn('Offline marker rendering error:', error);
+    }
+}
+
+window.addEventListener(
+    'dide-queue-change',
+    renderOfflinePendingMarkers
+);
+
+window.addEventListener(
+    'online',
+    renderOfflinePendingMarkers
+);
+
+window.addEventListener(
+    'offline',
+    renderOfflinePendingMarkers
+);
+
+window.addEventListener(
+    'languagechange',
+    renderOfflinePendingMarkers
+);
+
+setInterval(renderOfflinePendingMarkers, 2000);
+
+// ===== End Offline Pending Map Markers =====

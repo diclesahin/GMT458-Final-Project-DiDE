@@ -1,0 +1,50 @@
+services:
+  db:
+    image: postgis/postgis:16-3.4
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Required}
+      POSTGRES_DB: dide_db
+    volumes:
+      - dide_pgdata:/var/lib/postgresql/data
+      - ./docs/initial_setup/1_database_tables.sql:/docker-entrypoint-initdb.d/10-tables.sql:ro
+    healthcheck:
+      test: [CMD-SHELL, pg_isready -U postgres -d dide_db]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+  app:
+    build: .
+    ports:
+      - 127.0.0.1:3000:3000
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PORT: 3000
+      PGHOST: db
+      PGPORT: 5432
+      PGUSER: postgres
+      PGPASSWORD: ${PGPASSWORD:?Required}
+      PGDATABASE: dide_db
+      PGPOOL_MAX: 20
+      JWT_SECRET: ${JWT_SECRET:?Required}
+      EMAIL_ENCRYPTION_KEY: ${EMAIL_ENCRYPTION_KEY:?Required}
+      CORS_ORIGIN: http://localhost:3000
+      SITE_TITLE: DiDe Ankara
+      SITE_LOGO_URL: /DiDe-Logo.png
+      MAP_INITIAL_LAT: 39.9334
+      MAP_INITIAL_LNG: 32.8597
+      MAP_INITIAL_ZOOM: 11
+      DEFAULT_LANG: TR
+      CASE_STUDY: Milano
+      restrictGNSS: 'false'
+      OPEN_DATA: 'false'
+      OSRM_AUTOSTART: 'false'
+      EVENT_TYPE_VALIDITY_UNITS: seconds
+      LICENSE_CITIZEN: citizen_license.txt
+      LICENSE_EXPERT: expert_license.txt
+      LICENSE_SUPERVISOR: supervisor_license.txt
+volumes:
+  dide_pgdata:
+

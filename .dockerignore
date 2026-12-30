@@ -1,0 +1,12 @@
+node_modules
+.git
+.env
+npm-debug.log
+osrm-data
+
+# Local test artifacts
+performance/
+test-results/
+playwright-report/
+images/ss/
+jmeter.log

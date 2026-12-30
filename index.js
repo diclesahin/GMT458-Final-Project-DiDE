@@ -3295,6 +3295,13 @@ async function ensureDbSqlHelpers() {
   await run('event add created_by_name',     `ALTER TABLE public.event ADD COLUMN IF NOT EXISTS created_by_name text`);
   await run('event add created_by_role_name',`ALTER TABLE public.event ADD COLUMN IF NOT EXISTS created_by_role_name text`);
   await run('event add created_by_id',       `ALTER TABLE public.event ADD COLUMN IF NOT EXISTS created_by_id integer`);
+  // Offline report idempotency
+  await run('event add client_request_id',
+    `ALTER TABLE public.event ADD COLUMN IF NOT EXISTS client_request_id uuid`);
+
+  await run('event offline request unique index',
+    `CREATE UNIQUE INDEX IF NOT EXISTS event_offline_request_uniq
+     ON public.event (created_by_id, client_request_id)`);
   await run('event add active',              `ALTER TABLE public.event ADD COLUMN IF NOT EXISTS active boolean DEFAULT true`);
 
   // Drop legacy polygon_pk_values column if exists
@@ -6123,6 +6130,39 @@ app.get('/api/qfield/events', tryAuth, async (req, res) => {
 /* ===================== Olay Ekleme / Güncelleme (TEXT JSON) ===================== */
 app.post('/api/submit_olay', requireAuth, async (req, res) => {
   try {
+    // Validate offline request identity and account ownership.
+    const clientRequestId = req.body?.client_request_id ?? null;
+
+    if (clientRequestId !== null) {
+      const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+      if (typeof clientRequestId !== 'string' ||
+          !uuidPattern.test(clientRequestId)) {
+        return res.status(400).json({
+          error: 'invalid_client_request_id'
+        });
+      }
+
+      if (String(req.body?.offline_owner_id) !== String(req.user.id)) {
+        return res.status(403).json({
+          error: 'offline_owner_mismatch'
+        });
+      }
+
+      const existing = await pool.query(
+        `SELECT event_id FROM public.event
+         WHERE created_by_id = $1 AND client_request_id = $2`,
+        [req.user.id, clientRequestId]
+      );
+
+      if (existing.rowCount) {
+        return res.json({
+          success: true,
+          event_id: existing.rows[0].event_id,
+          duplicate: true
+        });
+      }
+    }
     // Solver (olay kapatan) kullanıcılar olay ekleyemez; yalnızca olay kapatabilir.
     if (req.user.role === 'user' && req.user.solver === true) {
       return res.status(403).json({ error: 'solver_cannot_add', message: getErrorMessage(req, 'solver_cannot_add') });
@@ -6210,7 +6250,7 @@ app.post('/api/submit_olay', requireAuth, async (req, res) => {
     let pkColumns = '';
     let pkPlaceholders = '';
     const pkVals = [];
-    let pkIdx = 11; // next placeholder index after $10 (direction)
+    let pkIdx = 12; // after client_request_id
 
     if (POLYGON_PKS.length > 0 && POLYGON_TABLE) {
       // Find which polygon contains this point and get its PK values
@@ -6244,13 +6284,34 @@ app.post('/api/submit_olay', requireAuth, async (req, res) => {
     const ins = await pool.query(
       `INSERT INTO event (latitude, longitude, event_type, description, geom,
                          created_by_name, created_by_role_name, created_by_id, active,
-                         photo_urls, video_urls, last_agreed_date, direction${pkColumns})
+                         photo_urls, video_urls, last_agreed_date, direction, client_request_id${pkColumns})
        VALUES ($1,$2,$3,$4, ST_SetSRID(ST_MakePoint($2,$1),4326),
                $5, $6, $7, true,
-               $8::text, $9::text, now(), $10${pkPlaceholders})
+               $8::text, $9::text, now(), $10, $11${pkPlaceholders})
+       ON CONFLICT (created_by_id, client_request_id) DO NOTHING
        RETURNING event_id`,
-      [lat, lng, olayTuruId, description ?? null, req.user.username, req.user.role, req.user.id, toJsonText(photoUrls), toJsonText(videoUrls), direction, ...pkVals]
+      [lat, lng, olayTuruId, description ?? null, req.user.username, req.user.role, req.user.id, toJsonText(photoUrls), toJsonText(videoUrls), direction, clientRequestId, ...pkVals]
     );
+    if (!ins.rowCount && clientRequestId !== null) {
+      const existing = await pool.query(
+        `SELECT event_id FROM public.event
+         WHERE created_by_id = $1 AND client_request_id = $2`,
+        [req.user.id, clientRequestId]
+      );
+
+      if (existing.rowCount) {
+        return res.json({
+          success: true,
+          event_id: existing.rows[0].event_id,
+          duplicate: true
+        });
+      }
+
+      return res.status(409).json({
+        error: 'offline_request_conflict'
+      });
+    }
+
     const event_id = ins.rows[0].event_id;
 
     const pId = p_id === '' || p_id == null ? null : parseInt(p_id, 10);

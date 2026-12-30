@@ -1,0 +1,100 @@
+name: DiDE Continuous Integration
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: JavaScript syntax checks
+        run: |
+          node --check index.js
+          node --check public/app.js
+          node --check public/offline-queue.js
+          node --check tests/offline-queue.spec.js
+          node --check tests/api-integration.js
+
+      - name: Security audit
+        run: npm audit --omit=dev --audit-level=high
+
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+
+      - name: Run offline browser tests
+        run: npm test -- --workers=1 --reporter=list
+
+      - name: Generate temporary CI credentials
+        run: |
+          DB_PASSWORD=$(openssl rand -hex 24)
+          echo "POSTGRES_PASSWORD=$DB_PASSWORD" >> .env
+          echo "PGPASSWORD=$DB_PASSWORD" >> .env
+          echo "JWT_SECRET=$(openssl rand -hex 32)" >> .env
+          echo "EMAIL_ENCRYPTION_KEY=$(openssl rand -hex 32)" >> .env
+
+      - name: Build and start Docker services
+        run: docker compose -f docker-compose.app.yml up -d --build
+
+      - name: Wait for application
+        run: |
+          for i in $(seq 1 60); do
+            if curl -fsS http://localhost:3000/api/config > /dev/null; then
+              echo "Application is ready"
+              exit 0
+            fi
+            sleep 5
+          done
+          exit 1
+
+      - name: Seed isolated test database
+        run: |
+          docker compose -f docker-compose.app.yml exec -T db psql -v ON_ERROR_STOP=1 -U postgres -d dide_db <<'SQL'
+          INSERT INTO public.users
+          (username,password_hash,role,email_verified,is_verified,is_active,registration_date)
+          VALUES
+          ('ci_test',crypt('CiTestOnly2026!',gen_salt('bf',10)),'user',true,true,true,now());
+
+          INSERT INTO public.event_type
+          (event_type_name,event_type_name_translations,active,public_,is_point,is_line,is_polygon,time_dependent)
+          VALUES
+          ('CI Test Type','CI Test Type',true,true,true,false,false,false);
+          SQL
+
+      - name: Run API integration tests
+        env:
+          TEST_USERNAME: ci_test
+          TEST_PASSWORD: 'CiTestOnly2026!'
+        run: node tests/api-integration.js
+
+      - name: Verify database integrity
+        run: |
+          COUNT=$(docker compose -f docker-compose.app.yml exec -T db psql -U postgres -d dide_db -tA -c "SELECT COUNT(*) FROM public.event WHERE description = 'CI Automated Sync Test';")
+          test "$COUNT" = "1"
+          echo "PASS: Exactly one synchronized event"
+
+      - name: Show Docker logs on failure
+        if: failure()
+        run: docker compose -f docker-compose.app.yml logs --tail=100
+
+      - name: Stop test services
+        if: always()
+        run: docker compose -f docker-compose.app.yml down -v
