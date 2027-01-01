@@ -18116,7 +18116,22 @@ async function updateOfflineStatus() {
     }
 
     try {
-        const count = await window.DiDEOffline.count(currentUser);
+        const owner = { ...currentUser };
+        const records = await window.DiDEOffline.pending(owner);
+
+        if (!currentUser ||
+            String(currentUser.id) !== String(owner.id) ||
+            currentUser.username !== owner.username) {
+            return;
+        }
+
+        const count = records.filter(
+            record => record.status !== 'failed'
+        ).length;
+
+        const failedCount = records.filter(
+            record => record.status === 'failed'
+        ).length;
 
         badge.style.display = 'block';
 
@@ -18131,7 +18146,13 @@ async function updateOfflineStatus() {
                 : offlineText('Çevrimdışı', 'Offline');
 
         badge.textContent = status + ' | ' +
-            offlineText('Bekleyen: ', 'Pending: ') + count;
+            offlineText('Bekleyen: ', 'Pending: ') + count +
+            ' | ' +
+            offlineText('Başarısız: ', 'Failed: ') + failedCount;
+
+        if (failedCount > 0 && !offlineSyncRunning) {
+            badge.style.background = '#b45309';
+        }
 
     } catch (error) {
         console.warn('Offline status error:', error);
@@ -18154,6 +18175,9 @@ async function syncOfflineEvents() {
         const records = await window.DiDEOffline.pending(user);
 
         for (const record of records) {
+            if (record.status === 'failed') {
+                continue;
+            }
             if (!navigator.onLine ||
                 !currentUser ||
                 String(currentUser.id) !== String(user.id) ||
@@ -18182,6 +18206,24 @@ async function syncOfflineEvents() {
                     response.status,
                     result
                 );
+
+                const permanentErrors = {
+                    invalid_client_request_id: 400,
+                    gecersiz_koordinat: 400,
+                    gecersiz_event_type: 400,
+                    single_media_only: 400,
+                    outside_boundary: 403
+                };
+
+                if (permanentErrors[result.error] === response.status) {
+                    await window.DiDEOffline.markFailed(
+                        record.id,
+                        user,
+                        result.error
+                    );
+                    continue;
+                }
+
                 break;
             }
 
@@ -18307,26 +18349,66 @@ async function renderOfflinePendingMarkers() {
             const content = document.createElement('div');
 
             const heading = document.createElement('strong');
-            heading.style.color = '#b45309';
-            heading.textContent = offlineText(
-                'Senkronizasyon bekliyor',
-                'Pending synchronization'
-            );
+            const isFailed = record.status === 'failed';
+
+            heading.style.color = isFailed
+                ? '#dc2626'
+                : '#b45309';
+
+            heading.textContent = isFailed
+                ? offlineText(
+                    'Senkronizasyon başarısız',
+                    'Synchronization failed'
+                )
+                : offlineText(
+                    'Senkronizasyon bekliyor',
+                    'Pending synchronization'
+                );
 
             const description = document.createElement('p');
             description.textContent =
                 record.payload.description || '';
 
             const info = document.createElement('small');
-            info.textContent = offlineText(
-                'Bu kayıt henüz sunucuya aktarılmadı.',
-                'This report has not been uploaded yet.'
-            );
+            const errorMessages = {
+                invalid_client_request_id: offlineText(
+                    'Geçersiz kayıt kimliği.',
+                    'Invalid request ID.'
+                ),
+                gecersiz_koordinat: offlineText(
+                    'Geçersiz koordinat.',
+                    'Invalid coordinates.'
+                ),
+                gecersiz_event_type: offlineText(
+                    'Olay kategorisi geçersiz veya pasif.',
+                    'Invalid or inactive event category.'
+                ),
+                single_media_only: offlineText(
+                    'Medya sınırı aşıldı.',
+                    'Media limit exceeded.'
+                ),
+                outside_boundary: offlineText(
+                    'Çalışma alanı dışında.',
+                    'Outside the study area.'
+                )
+            };
+
+            info.textContent = isFailed
+                ? (errorMessages[record.lastError] ||
+                    offlineText('Kayıt reddedildi.', 'Report rejected.')) +
+                    offlineText(
+                        ' Kayıt cihazda korunuyor.',
+                        ' Report retained on this device.'
+                    )
+                : offlineText(
+                    'Bu kayıt henüz sunucuya aktarılmadı.',
+                    'This report has not been uploaded yet.'
+                );
 
             content.append(heading, description, info);
 
             L.marker([lat, lng], {
-                icon: pinIcon('#f59e0b'),
+                icon: pinIcon(isFailed ? '#dc2626' : '#f59e0b'),
                 zIndexOffset: 600
             })
             .bindPopup(content)

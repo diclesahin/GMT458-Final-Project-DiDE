@@ -123,6 +123,39 @@ window.DiDEOffline = (() => {
         window.dispatchEvent(new Event('dide-queue-change'));
     }
 
+    async function failed(user) {
+        const records = await pending(user);
+        return records.filter(record => record.status === 'failed');
+    }
+
+    async function markFailed(id, user, errorCode) {
+        const owner = ownerKey(user);
+        const db = await openDB();
+
+        await new Promise((resolve, reject) => {
+            const tx = db.transaction(STORE, 'readwrite');
+            const store = tx.objectStore(STORE);
+            const request = store.get(id);
+
+            request.onsuccess = () => {
+                const record = request.result;
+
+                if (record && record.owner === owner) {
+                    record.status = 'failed';
+                    record.lastError = String(errorCode);
+                    record.failedAt = new Date().toISOString();
+                    store.put(record);
+                }
+            };
+
+            tx.oncomplete = resolve;
+            tx.onerror = () => reject(tx.error);
+            tx.onabort = () => reject(tx.error);
+        });
+
+        window.dispatchEvent(new Event('dide-queue-change'));
+    }
+
     async function count(user) {
         return (await pending(user)).length;
     }
@@ -132,6 +165,8 @@ window.DiDEOffline = (() => {
         enqueue,
         pending,
         remove,
+        failed,
+        markFailed,
         count
     };
 

@@ -113,3 +113,85 @@ test('Successful queue removal', async ({ page }) => {
 
     expect(count).toBe(0);
 });
+
+test('Failed report is retained', async ({ page }) => {
+    const result = await page.evaluate(async ({ payload, owner }) => {
+        const record = await window.DiDEOffline.enqueue(payload, owner);
+
+        await window.DiDEOffline.markFailed(
+            record.id, owner, 'gecersiz_event_type'
+        );
+
+        return {
+            records: await window.DiDEOffline.pending(owner),
+            failed: await window.DiDEOffline.failed(owner)
+        };
+    }, { payload, owner });
+
+    expect(result.records).toHaveLength(1);
+    expect(result.failed).toHaveLength(1);
+    expect(result.failed[0].status).toBe('failed');
+    expect(result.failed[0].lastError).toBe('gecersiz_event_type');
+    expect(Date.parse(result.failed[0].failedAt)).not.toBeNaN();
+    expect(result.failed[0].payload.description).toBe(payload.description);
+});
+
+test('Failed status persists after reload', async ({ page }) => {
+    await page.evaluate(async ({ payload, owner }) => {
+        const record = await window.DiDEOffline.enqueue(payload, owner);
+
+        await window.DiDEOffline.markFailed(
+            record.id, owner, 'outside_boundary'
+        );
+    }, { payload, owner });
+
+    await page.reload();
+    await page.addScriptTag({ path: 'public/offline-queue.js' });
+
+    const failed = await page.evaluate(
+        owner => window.DiDEOffline.failed(owner), owner
+    );
+
+    expect(failed).toHaveLength(1);
+    expect(failed[0].lastError).toBe('outside_boundary');
+});
+
+test('Unauthorized failure marking is prevented', async ({ page }) => {
+    const result = await page.evaluate(async ({ payload, owner, other }) => {
+        const record = await window.DiDEOffline.enqueue(payload, owner);
+
+        await window.DiDEOffline.markFailed(
+            record.id, other, 'gecersiz_event_type'
+        );
+
+        return {
+            records: await window.DiDEOffline.pending(owner),
+            failed: await window.DiDEOffline.failed(owner)
+        };
+    }, { payload, owner, other });
+
+    expect(result.records).toHaveLength(1);
+    expect(result.failed).toHaveLength(0);
+});
+
+test('Failed records remain isolated by account', async ({ page }) => {
+    const result = await page.evaluate(async ({ payload, owner, other }) => {
+        const record = await window.DiDEOffline.enqueue(payload, owner);
+
+        await window.DiDEOffline.markFailed(
+            record.id, owner, 'gecersiz_event_type'
+        );
+
+        await window.DiDEOffline.enqueue(payload, other);
+
+        return {
+            ownerFailed: await window.DiDEOffline.failed(owner),
+            otherFailed: await window.DiDEOffline.failed(other),
+            otherRecords: await window.DiDEOffline.pending(other)
+        };
+    }, { payload, owner, other });
+
+    expect(result.ownerFailed).toHaveLength(1);
+    expect(result.otherFailed).toHaveLength(0);
+    expect(result.otherRecords).toHaveLength(1);
+});
